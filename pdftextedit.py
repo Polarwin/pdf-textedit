@@ -52,31 +52,59 @@ def cmd_find(args):
     print(f"\nFound {total} occurrence(s) of {args.text!r}.")
 
 
-def _apply_edit(args, make_text):
-    """Shared redact-and-reinsert loop.
+def _spans(page):
+    """Flat list of all text spans on a page (each has font, size, origin, bbox)."""
+    out = []
+    for block in page.get_text("dict")["blocks"]:
+        for line in block.get("lines", []):
+            out.extend(line["spans"])
+    return out
 
-    make_text(found) -> the string to draw in place of each match.
+
+def _match_span(rect, spans):
+    """The span whose bounding box overlaps `rect` the most (source of the match)."""
+    best, best_area = None, 0.0
+    for s in spans:
+        inter = fitz.Rect(s["bbox"]) & rect
+        if not inter.is_empty:
+            area = abs(inter.get_area())
+            if area > best_area:
+                best, best_area = s, area
+    return best
+
+
+def _apply_edit(args, make_text):
+    """Erase each match, then draw the new text at the match's own baseline.
+
+    We do NOT stuff the replacement into the redaction box (that scales long
+    text down to fit the old width). Instead we redact to remove the old glyphs,
+    then draw the replacement as a fresh text element at the original baseline
+    and font size, so it keeps the right size and can extend past the old width.
+
+    make_text(args) -> the string to draw for each match.
     """
     doc = fitz.open(args.input)
-    color = (0, 0, 0)
-    fill = (1, 1, 1)  # white box under the old text
     total = 0
     for pno, page in enumerate(doc, start=1):
         if args.page and pno != args.page:
             continue
+        spans = _spans(page)
         rects = page.search_for(args.search)
+        placements = []
         for r in rects:
-            page.add_redact_annot(
-                r,
-                text=make_text(args),
-                fontname=args.font,
-                fontsize=args.fontsize or r.height * 0.8,
-                text_color=color,
-                fill=fill,
-                align=fitz.TEXT_ALIGN_LEFT,
-            )
+            src = _match_span(r, spans)
+            size = args.fontsize or (src["size"] if src else r.height * 0.9)
+            # span["origin"] is the baseline start; fall back to the rect bottom.
+            baseline_y = src["origin"][1] if src else r.y1
+            placements.append((fitz.Point(r.x0, baseline_y), size))
+            page.add_redact_annot(r, fill=(1, 1, 1))  # erase the old text only
         if rects:
             page.apply_redactions()
+        new_text = make_text(args)
+        for point, size in placements:
+            page.insert_text(
+                point, new_text, fontname=args.font, fontsize=size, color=(0, 0, 0)
+            )
         total += len(rects)
 
     if total == 0:
